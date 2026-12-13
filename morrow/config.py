@@ -15,7 +15,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ui_mode": "study",          # "study" (全功能卡片) 或 "disguise" (摸鱼模式)
     "auto_play_audio": True,     # 是否自动播放单词发音
     "word_audio_timing": "answer",  # "answer" 翻面时，"recall" 看词时
-    "auto_play_example": False,  # 第二屏自动朗读第一条例句
+    "auto_play_example": False,  # 单词读完后自动朗读第一条例句
     "accent": "US",              # "US" (美音) 或 "UK" (英音)
     "data_dir": "data",          # 数据与缓存根目录
     "record_enabled": True,      # 记录学习历史

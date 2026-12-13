@@ -4,6 +4,13 @@ config.json
 # 本地音频缓存与持久化数据
 data/audio_cache/
 data/history/
+data/export_words.db
+data/export_words.db-*
+data/mnemonics.db
+data/mnemonics.db-*
+data/.collector-session.lock
+output/
+tmp/
 *.mp3
 
 # Python 缓存

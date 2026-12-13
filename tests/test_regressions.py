@@ -84,6 +84,79 @@ class AsyncRegressions(unittest.IsolatedAsyncioTestCase):
         self.buffer = StringIO()
         self.console = Console(file=self.buffer, width=120)
 
+    async def test_card_clicks_reveal_judge_and_undo(self):
+        first = {"id": "a", "spelling": "a"}
+        second = {"id": "b", "spelling": "b"}
+        client = Mock(progress={}, get_word=AsyncMock(side_effect=[first, first]),
+                      submit_response=AsyncMock(return_value=True), last_next_word=second)
+        keys = AsyncMock(side_effect=["mouse_right", "mouse_left", "mouse_left", "u",
+                                      "mouse_left", "mouse_right", "q"])
+        with patch.object(cli, "async_read_key", keys), patch.object(cli, "audio_engine"):
+            await cli.run_learning_session(client, self.config, self.console)
+        self.assertEqual(client.get_word.await_args_list[-1], call(back=True))
+        self.assertEqual([(c.kwargs["word_id"], c.kwargs["response"])
+                          for c in client.submit_response.await_args_list],
+                         [("a", "FAMILIAR"), ("a", "VAGUE")])
+
+    async def test_continuous_clicks_through_redraw_and_next_card(self):
+        import ctypes
+        from collections import deque
+        from morrow.card_input import Record
+
+        events = deque()
+        for flag in (0, 2):
+            for buttons in (1, 0):
+                record = Record()
+                record.kind = 2
+                record.event.mouse.buttons = buttons
+                record.event.mouse.flags = flag if buttons else 0
+                events.append(record)
+        for char in "\x1b[<0;12;3M\x1b[<0;12;3mq":
+            record = Record()
+            record.kind = 1
+            record.event.key.down = 1
+            record.event.key.char = char
+            events.append(record)
+
+        def get_count(handle, count):
+            count._obj.value = len(events)
+            return True
+
+        def read(handle, record, size, count):
+            ctypes.memmove(record, ctypes.byref(events.popleft()), ctypes.sizeof(Record))
+            count._obj.value = 1
+            return True
+
+        api = Mock()
+        api.GetNumberOfConsoleInputEvents.side_effect = get_count
+        api.ReadConsoleInputW.side_effect = read
+        api.GetConsoleMode.side_effect = lambda h, mode: setattr(mode._obj, 'value', 0x47) or True
+        client = Mock(progress={}, get_word=AsyncMock(return_value={"id": "a", "spelling": "a"}),
+                      submit_response=AsyncMock(return_value=True), last_next_word={"id": "b", "spelling": "b"})
+        self.config.set("ui_mode", "study")
+        console = Console(file=self.buffer, force_terminal=True)
+        output = Mock()
+        with (
+            patch.object(cli.sys, "platform", "win32"),
+            patch.object(cli.sys, "stdin", Mock()),
+            patch.object(cli.sys, "stdout", output),
+            patch.dict(cli.sys.modules, {"msvcrt": Mock(get_osfhandle=Mock(return_value=1))}),
+            patch.dict(cli.os.environ, {"WT_SESSION": "test"}),
+            patch.object(ctypes, "WinDLL", return_value=api, create=True),
+            patch.object(cli, "audio_engine"),
+            patch.object(cli, "async_read_key", AsyncMock(side_effect=AssertionError("unexpected fallback"))),
+            patch.object(cli, "render_study_answer_card") as answer,
+            patch.object(cli, "render_study_recall_card") as recall,
+        ):
+            await asyncio.wait_for(cli.run_learning_session(client, self.config, console), 2)
+        self.assertEqual([c.args[1]["id"] for c in recall.call_args_list], ["a", "b"])
+        self.assertEqual([c.args[1]["id"] for c in answer.call_args_list], ["a", "b"])
+        client.submit_response.assert_awaited_once()
+        self.assertEqual(client.submit_response.await_args.kwargs["word_id"], "a")
+        self.assertEqual(api.SetConsoleMode.call_count, 2)
+        self.assertEqual(api.SetConsoleMode.call_args.args[1], 0x47)
+        self.assertEqual(output.write.call_args_list, [call("\x1b[?1000h\x1b[?1006h"), call("\x1b[?1006l\x1b[?1000l")])
+
     async def test_boss_keys_resume_the_same_learning_stage(self):
         client = Mock(
             progress={},
@@ -226,7 +299,7 @@ class AsyncRegressions(unittest.IsolatedAsyncioTestCase):
 
                 async def read_key():
                     if not play_counts:
-                        audio.prefetch_word.assert_called_once_with(word["audio_uk"], fallback_text="company", accent="US")
+                        audio.prefetch_word.assert_called_once_with("company", accent="US")
                     play_counts.append(audio.play_word.call_count)
                     return next(keys)
 
@@ -238,35 +311,42 @@ class AsyncRegressions(unittest.IsolatedAsyncioTestCase):
                     await cli.run_learning_session(client, self.config, self.console)
                 self.assertEqual(play_counts, [0, 0, 1, 2, 3])
                 self.assertEqual(audio.prefetch_word.call_args_list, [
-                    call(word["audio_uk"], fallback_text="company", accent="US"),
-                    call(word["audio_uk"], fallback_text="company", accent="UK"),
+                    call("company", accent="US"),
+                    call("company", accent="UK"),
                 ])
                 self.assertEqual(audio.play_word.call_args_list, [
-                    call(word["audio_uk"], fallback_text="company", accent="UK", example=""),
+                    call("company", accent="UK", example=""),
                 ] * 3)
 
     async def test_reveal_with_both_audio_preferences_and_manual_replay(self):
         self.config.set("auto_play_example", True)
         word = {"id": "company", "spelling": "company", "phrases": [{"en": "First sentence."}]}
         client = Mock(progress={}, get_word=AsyncMock(return_value=word))
-        replay = call("", fallback_text="company", accent="US", example="")
-        for auto_word in (True, False):
-            with self.subTest(auto_word=auto_word):
-                self.config.set("auto_play_audio", auto_word)
+        replay = call("company", accent="US", example="First sentence.")
+        for timing in ("answer", "recall", "off"):
+            with self.subTest(timing=timing):
+                self.config.set("auto_play_audio", timing != "off")
+                self.config.set("word_audio_timing", timing)
                 with (
                     patch.object(cli, "async_read_key", AsyncMock(side_effect=[" ", "\r", "q"])),
                     patch.object(cli, "audio_engine") as audio,
                 ):
                     await cli.run_learning_session(client, self.config, self.console)
-                if auto_word:
-                    self.assertEqual(audio.play_word.call_args_list, [
-                        call("", fallback_text="company", accent="US", example="First sentence."),
-                        replay,
-                    ])
-                    audio.speak_sentence.assert_not_called()
-                else:
-                    self.assertEqual(audio.play_word.call_args_list, [replay])
-                    audio.speak_sentence.assert_called_once_with("First sentence.", accent="US")
+                self.assertEqual(audio.play_word.call_args_list, [replay] * (1 if timing == "off" else 2))
+                audio.speak_sentence.assert_not_called()
+
+    async def test_follow_toggle_persists_and_only_chains_first_example(self):
+        word = {"id": "company", "spelling": "company",
+                "phrases": [{"en": "First."}, {"en": "Second."}]}
+        client = Mock(progress={}, get_word=AsyncMock(return_value=word))
+        for expected in ("First.", ""):
+            with (
+                patch.object(cli, "async_read_key", AsyncMock(side_effect=["A", "p", "q"])),
+                patch.object(cli, "audio_engine") as audio,
+            ):
+                await cli.run_learning_session(client, self.config, self.console)
+                audio.play_word.assert_called_once_with("company", accent="US", example=expected)
+                self.assertEqual(Config(self.config.config_path).auto_play_example, bool(expected))
 
     async def test_recall_audio_preference_plays_once_before_reveal(self):
         self.config.set("auto_play_audio", True)
@@ -666,49 +746,34 @@ class StorageRegressions(unittest.TestCase):
             self.assertEqual(results, [results[0]] * 6)
             self.assertEqual(list(Path(directory).iterdir()), [Path(results[0])])
 
-    def test_word_prefetch_prepares_official_or_fallback_audio_for_playback(self):
-        url = "https://example.invalid/greet.mp3"
-        sample = b"ID3" + b"x" * 400
-        for official_available in (True, False):
-            with self.subTest(official_available=official_available), TemporaryDirectory() as directory:
-                audio = AudioEngine(directory)
-                audio._winmm = Mock()
-                started = threading.Event()
-                finish_download = threading.Event()
+    def test_word_and_sentence_share_neural_audio_only(self):
+        with TemporaryDirectory() as directory:
+            audio = AudioEngine(directory)
+            audio._winmm = Mock()
+            async def synthesize(text, voice, path):
+                Path(path).write_bytes(b"ID3" + b"x" * 400)
+                return True
 
-                def download(actual_url, path):
-                    started.set()
-                    if not finish_download.wait(timeout=3) or not official_available:
-                        return False
-                    Path(path).write_bytes(sample)
-                    return True
-
-                def synthesize(text, accent, path):
-                    Path(path).write_bytes(sample)
-                    return True
-
-                with (
-                    patch.object(audio, "_download", side_effect=download) as fetch,
-                    patch.object(audio, "_synth_sentence", side_effect=synthesize) as synth,
-                    patch.object(audio, "_play_file_sync", return_value=True) as play,
-                    ThreadPoolExecutor(max_workers=1) as pool,
-                ):
-                    audio.prefetch_word(url, fallback_text="greet", accent="UK")
-                    try:
-                        self.assertTrue(started.wait(timeout=2))
-                        play.assert_not_called()
-                        playback = pool.submit(audio.play_word, url, False, fallback_text="greet", accent="UK")
-                    finally:
-                        finish_download.set()
-                    playback.result(timeout=3)
-                    audio.play_word(url, False, fallback_text="greet", accent="UK")
-
-                fetch.assert_called_once()
-                self.assertEqual(synth.call_count, 0 if official_available else 1)
-                self.assertEqual(play.call_count, 2)
-                first_file = play.call_args_list[0].args[0]
-                self.assertEqual(first_file, play.call_args_list[1].args[0])
-                self.assertEqual(Path(first_file).read_bytes(), sample)
+            with (
+                patch.object(audio, "_download") as fetch,
+                patch.object(audio, "_async_synth_edge", side_effect=synthesize) as synth,
+                patch.object(audio, "_play_file_sync", return_value=True) as play,
+            ):
+                audio.prefetch_word("greet")
+                audio.play_word("greet", False)
+                audio.speak_sentence("greet", False)
+                audio.play_word("greet", False, accent="UK")
+                self.assertEqual([c.args[1] for c in synth.call_args_list],
+                                 ["en-US-JennyNeural", "en-GB-SoniaNeural"])
+                self.assertEqual(play.call_count, 3)
+                synth.side_effect = None
+                synth.return_value = False
+                audio.play_word("uncached", False, example="greet")
+                self.assertEqual(play.call_count, 3)
+                play.return_value = False
+                audio.play_word("greet", False, example="greet")
+                self.assertEqual(play.call_count, 4)
+                fetch.assert_not_called()
 
     def test_word_replay_reuses_the_decoded_sound_and_open_channel(self):
         audio = AudioEngine()
@@ -725,10 +790,9 @@ class StorageRegressions(unittest.TestCase):
 
         mixer.Sound.side_effect = decode
         example = Mock()
-        url = "https://example.invalid/word.mp3"
         with (
             patch.dict(cli.sys.modules, {"pygame": Mock(error=RuntimeError, mixer=mixer)}),
-            patch.object(audio, "download_url_if_needed", return_value="word.mp3") as download,
+            patch.object(audio, "_ensure_sentence_mp3", return_value="word.mp3") as download,
             patch.object(audio, "_play_file_sync") as legacy_play,
             patch.object(audio, "_speak_sentence_sync", example),
             audio.word_output(),
@@ -736,17 +800,17 @@ class StorageRegressions(unittest.TestCase):
             order = Mock()
             order.attach_mock(channel.play, "play")
             order.attach_mock(example, "example")
-            audio.prefetch_word(url, fallback_text="word")
+            audio.prefetch_word("word")
             self.assertTrue(decoded.wait(timeout=2))
             channel.play.assert_not_called()
 
-            audio.play_word(url, async_play=False, fallback_text="word", example="A word.")
+            audio.play_word("word", async_play=False, example="A word.")
             cancelled = audio._cancelled
-            audio.play_word(url, async_play=False, fallback_text="word")
+            audio.play_word("word", async_play=False)
 
         self.assertEqual(order.mock_calls, [call.play(sound), call.example("A word.", "US", cancelled), call.play(sound)])
         legacy_play.assert_not_called()
-        download.assert_called_once_with(url)
+        download.assert_called_once_with("word", "US")
         mixer.Sound.assert_called_once_with(file="word.mp3")
         mixer.init.assert_called_once()
         mixer.Channel.assert_called_once_with(0)
@@ -758,11 +822,11 @@ class StorageRegressions(unittest.TestCase):
         playback = Mock()
         playback.word.return_value = True
         with (
-            patch.object(audio, "download_url_if_needed", return_value="word.mp3"),
+            patch.object(audio, "_ensure_sentence_mp3", return_value="word.mp3"),
             patch.object(audio, "_play_file_sync", playback.word),
             patch.object(audio, "_speak_sentence_sync", playback.speak),
         ):
-            audio.play_word("https://example.invalid/word.mp3", async_play=False, example="Example.")
+            audio.play_word("word", async_play=False, example="Example.")
             self.assertEqual(playback.mock_calls, [
                 call.word("word.mp3", audio._cancelled),
                 call.speak("Example.", "US", audio._cancelled),
@@ -774,7 +838,7 @@ class StorageRegressions(unittest.TestCase):
                 return True
 
             playback.word.side_effect = cancel
-            audio.play_word("https://example.invalid/word.mp3", async_play=False, example="Example.")
+            audio.play_word("word", async_play=False, example="Example.")
             playback.speak.assert_not_called()
 
     def test_stop_interrupts_playback(self):

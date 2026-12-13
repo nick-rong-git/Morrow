@@ -58,3 +58,17 @@ class TerminalRegressions(TestCase):
         ):
             self.assertIsNone(terminal._enable_virtual_terminal())
         load_dll.assert_not_called()
+
+class MouseInputTests(TestCase):
+    def test_buttons_and_wheel(self):
+        from morrow.card_input import Record, command
+        record = Record()
+        record.kind = 2
+        for buttons, flags, expected in [
+            (1, 0, "mouse_left"), (1, 2, "mouse_left"), (2, 0, "mouse_right"),
+            (4, 0, "u"), (0, 0, None), (1, 1, None), (3, 0, None),
+            (120 << 16, 4, "up"), (-120 << 16, 4, "down"),
+        ]:
+            record.event.mouse.buttons = buttons
+            record.event.mouse.flags = flags
+            self.assertEqual(command(record), expected)

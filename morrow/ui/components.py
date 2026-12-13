@@ -33,10 +33,10 @@ def render_judge_hotkeys() -> Text:
     """判答阶段快捷键导航栏"""
     t = Text()
     t.append("  [1] ", style="bold #50fa7b")
-    t.append("认识  ", style="#50fa7b")
+    t.append("认识(左键)  ", style="#50fa7b")
     
     t.append("[2] ", style="bold #f1fa8c")
-    t.append("模糊  ", style="#f1fa8c")
+    t.append("模糊(右键)  ", style="#f1fa8c")
     
     t.append("[3] ", style="bold #ff5555")
     t.append("忘记  ", style="#ff5555")
@@ -51,12 +51,13 @@ def render_judge_hotkeys() -> Text:
     t.append("[e] ", style="bold #8be9fd")
     t.append("读例句(4/5/6)  ", style="#8be9fd")
     
+    t.append("[a] 首句跟读开关  ", style="#8be9fd")
     t.append("[t] ", style="bold #f1fa8c")
     t.append("切英美  ", style="#f1fa8c")
     
     t.append("│  ", style="dim #6272a4")
     t.append("[u] ", style="bold #ff79c6")
-    t.append("撤回  ", style="#ff79c6")
+    t.append("撤回(中键)  ", style="#ff79c6")
     
     t.append("[/] ", style="bold #50fa7b")
     t.append("查词  ", style="#50fa7b")
@@ -77,19 +78,20 @@ def render_judge_hotkeys() -> Text:
 def render_recall_hotkeys() -> Text:
     """看词回忆阶段快捷键导航栏"""
     t = Text()
-    t.append("  [空格 / 回车] ", style="bold #50fa7b")
+    t.append("  [空格 / 回车 / 左键] ", style="bold #50fa7b")
     t.append("看答案释义  ", style="#50fa7b")
     
     t.append("│  ", style="dim #6272a4")
     t.append("[p] ", style="bold #00f0ff")
     t.append("听发音  ", style="#00f0ff")
     
+    t.append("[a] 首句跟读开关  ", style="#8be9fd")
     t.append("[t] ", style="bold #f1fa8c")
     t.append("切英美音  ", style="#f1fa8c")
     
     t.append("│  ", style="dim #6272a4")
     t.append("[u] ", style="bold #ff79c6")
-    t.append("撤回  ", style="#ff79c6")
+    t.append("撤回(中键)  ", style="#ff79c6")
     
     t.append("[/] ", style="bold #50fa7b")
     t.append("即时查词  ", style="#50fa7b")

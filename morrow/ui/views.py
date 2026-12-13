@@ -119,8 +119,7 @@ async def show_dictionary_modal(console: Console) -> None:
     console.print(panel)
 
     # 播放查词发音
-    if res.get("audio_url"):
-        audio_engine.play_word(res["audio_url"], async_play=True)
+    audio_engine.play_word(word_input)
 
     await _ask(console, "\n  [dim]按回车键返回[/dim]", default="", show_default=False)
 
@@ -333,7 +332,7 @@ async def show_settings_modal(console: Console, config) -> None:
         t.add_row(Text("[3]"), "打开墨墨学习网页", WEB_STUDY_URL)
         t.add_row(Text("[4]"), "发音偏好 (美音 / 英音)", config.accent)
         t.add_row(Text("[5]"), "单词自动发音时机", audio_labels[config.word_audio_timing])
-        t.add_row(Text("[6]"), "例句自动朗读", "开启" if config.auto_play_example else "关闭")
+        t.add_row(Text("[6]"), "单词读完后朗读首句", "开启" if config.auto_play_example else "关闭")
         t.add_row(Text("[7]"), "手动更新背词凭证", "粘贴 WebSocket 地址或 ws_token")
 
         console.print(Panel(t, title="MORROW · 系统与凭证设置", box=CARD_BOX, border_style="#00f0ff"))

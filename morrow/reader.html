@@ -1,0 +1,209 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Morrow · 完整美音词表</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;width:94%;max-width:1240px;background:#f6f8f6;color:#263d39;font:15px/1.6 Arial,"Microsoft YaHei",sans-serif}
+header,nav{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:24px 0 15px}b{font: bold 29px Georgia;color:#106e60}small,#msg{color:#54726b}input,button,select{font:inherit;color:inherit;background:white;border:1px solid #cadbd5;padding:6px 12px;border-radius:7px}input{margin-left:auto;max-width:100%}button,select{cursor:pointer}button:disabled{opacity:.4}nav{margin-bottom:14px;font-size:14px}#msg{margin-right:auto}
+table{border-collapse:separate;border-spacing:0;width:100%;table-layout:fixed;border:1px solid #68ab9e;border-radius:9px;background:white}th,td{padding:14px;border-right:1px solid #b3d9d0;border-bottom:1px solid #b3d9d0;text-align:left;overflow-wrap:anywhere;white-space:pre-line}th{position:sticky;top:0;background:#acddd1;padding:9px 14px}th:first-child,td:first-child{text-align:center;width:6%;padding:5px}td:first-child{color:#218375}th:nth-child(2){width:24%}th:nth-child(3){width:31%;background:#f4cb82}th:last-child{background:#eea083}td:last-child,th:last-child{border-right:none}tr:last-child td{border-bottom:none}tbody tr{content-visibility:auto;contain-intrinsic-height:auto 260px}tr:hover{background:#f8fcfb}
+td button{display:block;text-align:left;background:none;border:0;padding:0}td button:after{content:' ▶';color:#158878;font-size:12px}td button:hover{text-decoration:underline}td button.active{background:#cff4e7}td button.waiting:after{content:" …"}td button.active:not(.waiting):after{content:' ■'}td:nth-child(2) button{font:bold 21px/1.4 Arial;color:#117867}i{display:block;font:15px/2 "Segoe UI";color:#6f807e}em{display:table;background:#e3f4ed;color:#107667;padding:0 6px;font:13px/1.7 sans-serif;margin-bottom:4px}div+div{margin-top:14px}span{font-size:14px;color:#67756f}strong{color:#d85443}
+@media(max-width:760px){thead{display:none}table,tbody,tr,td{display:block;width:100%}td:first-child{float:right;width:auto;padding:14px}td{border:0;padding:10px 15px}tr{border-bottom:2px solid #68ab9e}input{width:100%}}
+#notice{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:10;background:#193f38;color:white;padding:10px 18px;border-radius:10px;max-width:90vw;box-shadow:0 3px 16px #0002;pointer-events:none}
+</style><output id="notice" role="status" hidden></output>
+<header><b>Morrow</b><small id="total"></small><input type="search" placeholder="搜索单词或释义" aria-label="搜索单词或释义"></header>
+<nav><label><input id="translation" type="checkbox" checked style="width:auto"> 例句翻译</label><label><input id="follow" type="checkbox" style="width:auto"> 单词后读首句</label><output id="msg">点击英文播放 Jenny 美音，再点停止</output><button id="topBtn">回到顶部</button></nav>
+<table><thead><tr><th>序号</th><th>单词 / 释义</th><th>助记</th><th>例句</th></tr></thead><tbody></tbody></table>
+<script>
+const rows=@@DATA@@, $=s=>document.querySelector(s), body=$('tbody'), msg=$('#msg')
+let list=rows, player, active
+$('#total').textContent=rows.length+' 词 · '+rows.reduce((s,r)=>s+r[5].length,0)+' 条例句 · 美音'
+// Keep one synthesis slot free for an explicit click.
+const ready=new Map(), visible=new Set()
+let warming=null, hover=null, timer, hoverTimer
+const ctx=new AudioContext({latencyHint:'interactive'}), pending=new Map()
+let generation=0, offline=false, probeTimer, noticeTimer, localAudio
+function notify(text,duration=5000){
+ const box=$('#notice')
+ clearTimeout(noticeTimer)
+ box.textContent=text
+ box.hidden=!text
+ if(duration)noticeTimer=setTimeout(()=>box.hidden=true,duration)
+}
+async function probe(){
+ clearTimeout(probeTimer)
+ try{
+  const r=await fetch('@@BASE@@/health',{cache:'no-store',signal:AbortSignal.timeout(2500)})
+  if(!r.ok||(await r.json()).voices?.US!=='en-US-JennyNeural')throw Error()
+  if(offline){offline=false;notify('发音服务已恢复，可以播放新词了',2500);schedule()}
+ }catch{
+  if(!offline)notify('发音服务未连接，已缓存的录音仍可播放。新词请先运行「启动发音服务.bat」',8000)
+  offline=true
+  probeTimer=setTimeout(probe,5000)
+ }
+}
+probe()
+window.addEventListener('focus',probe)
+async function getAudio(key){
+ const url='@@BASE@@/audio/US/'+key+'.mp3'
+ let response
+ try{
+  response=await fetch(url,{signal:AbortSignal.timeout(45000)})
+  if(response.status===503){
+   await new Promise(resolve=>setTimeout(resolve,3000))
+   response=await fetch(url,{signal:AbortSignal.timeout(45000)})
+  }
+ }catch(e){probe();throw e}
+ if(!response.ok)throw Error('HTTP '+response.status)
+ return response.arrayBuffer()
+}
+function recording(key){
+ if(ready.has(key))return ready.get(key)
+ if(pending.has(key))return pending.get(key)
+ const request=getAudio(key)
+ .then(bytes=>ctx.decodeAudioData(bytes))
+ .then(buffer=>{
+  // Skip only near-silence, retaining a margin for quiet consonants.
+  const samples=buffer.getChannelData(0), rate=buffer.sampleRate
+  let i=0
+  while(i<Math.min(samples.length,rate*.35)&&Math.abs(samples[i])<.001)i++
+  const offset=i<samples.length&&i<rate*.35?Math.max(0,i/rate-.025):0
+  const clip={buffer,offset}
+  ready.set(key,clip)
+  if(ready.size>48)ready.delete(ready.keys().next().value)
+  return clip
+ }).finally(()=>pending.delete(key))
+ pending.set(key,request)
+ return request
+}
+function warm(){
+ if(offline||document.hidden||warming)return
+ const candidates=[...visible].filter(b=>b.isConnected).sort((a,b)=>a.closest("tr").rowIndex-b.closest("tr").rowIndex || (a.compareDocumentPosition(b)&4?-1:1))
+ if(hover?.isConnected)candidates.unshift(hover)
+ const btn=candidates.slice(0,24).find(b=>!ready.has(b.dataset.key))
+ if(!btn)return
+ warming=true
+ Promise.resolve(recording(btn.dataset.key)).then(()=>schedule(30),()=>{if(!offline)schedule(12000)}).finally(()=>warming=false)
+}
+function schedule(delay=200){clearTimeout(timer);timer=setTimeout(warm,delay)}
+const observer=new IntersectionObserver(entries=>{
+ for(const e of entries){
+  if(e.isIntersecting)visible.add(e.target)
+  else visible.delete(e.target)
+ }
+ schedule()
+})
+document.addEventListener('visibilitychange',()=>schedule())
+body.addEventListener('pointerover',e=>{
+ const b=e.target.closest('button')
+ if(!b)return
+ clearTimeout(hoverTimer)
+ hoverTimer=setTimeout(()=>{hover=b;warm()},65)
+})
+body.addEventListener('pointerout',()=>{clearTimeout(hoverTimer);hover=null})
+body.addEventListener('pointerdown',e=>{
+ if(e.target.closest('button')&&ctx.state!=='running')ctx.resume().catch(()=>{})
+})
+function stop(){
+ generation++
+ if(localAudio){
+  localAudio.onended=localAudio.onerror=null
+  localAudio.pause()
+  localAudio=null
+ }
+ if(player){
+  player.onended=null
+  const now=ctx.currentTime
+  player.volume.gain.setTargetAtTime(0,now,.001)
+  player.stop(now+.005)
+  player=null
+ }
+ if(active)notify('')
+ active?.classList.remove('active','waiting');active=null;msg.textContent='点击英文播放 Jenny 美音，再点停止'
+}
+const follow=$('#follow')
+const followSetting='morrow.followFirst'
+try{follow.checked=localStorage.getItem(followSetting)==='1'}catch{}
+follow.onchange=()=>{
+ try{localStorage.setItem(followSetting,follow.checked?'1':'0')}catch{}
+}
+function finished(btn,id){
+ if(id!==generation)return
+ const next=follow.checked && btn.closest('td').cellIndex===1
+  ? btn.closest('tr').cells[3].querySelector('button') : null
+ player=null
+ localAudio=null
+ stop()
+ if(next)play(next,next.dataset.key)
+}
+async function playLocal(btn,key,id){
+ if(id!==generation)return
+ const audio=localAudio=new Audio('audio/US/'+key+'.mp3')
+ audio.onended=()=>finished(btn,id)
+ try{
+  await audio.play()
+  if(id!==generation)return
+  btn.classList.remove('waiting')
+  msg.textContent='正在播放本地录音'
+  notify('')
+ }catch{
+  if(id!==generation)return
+  stop()
+  notify(offline?'本地没有这条录音。请双击「启动发音服务.bat」，连接后再点一次。':'美音加载失败，请检查网络，稍后再点一次。',8500)
+ }
+}
+async function play(btn,key){
+ const same=active===btn;stop();if(same)return
+ const id=generation
+ active=btn;btn.classList.add('active')
+ notify('')
+ if(offline&&!ready.has(key))return playLocal(btn,key,id)
+ const slow=setTimeout(()=>{
+  if(id===generation&&!player){btn.classList.add('waiting');msg.textContent='正在准备美音…';notify(msg.textContent,0)}
+ },220)
+ try{
+  const resume=ctx.state==='running'?null:ctx.resume()
+  const clip=ready.get(key)||recording(key)
+  const {buffer,offset}=resume?(await Promise.all([clip,resume]))[0]:ready.has(key)?clip:await clip
+  if(id!==generation)return
+  const source=ctx.createBufferSource()
+  source.buffer=buffer
+  source.volume=ctx.createGain()
+  source.connect(source.volume).connect(ctx.destination)
+  source.onended=()=>finished(btn,id)
+  source.start(0,offset)
+  player=source
+  notify('')
+  btn.classList.remove('waiting')
+  msg.textContent='正在播放 · 再点停止'
+ }catch{
+  if(id===generation){await probe();await playLocal(btn,key,id)}
+ }finally{clearTimeout(slow)}
+}
+function add(parent,tag,t=''){const el=document.createElement(tag);el.textContent=t||'';parent.append(el);return el}
+function sound(parent,[text,key],h){
+ const btn=add(parent,'button',text)
+ if(h&&h.length===2&&h[0]>=0&&h[1]>h[0]&&h[1]<=text.length){
+ btn.textContent=text.slice(0,h[0]);add(btn,'strong',text.slice(...h));btn.append(text.slice(h[1]))}
+ btn.dataset.key=key;observer.observe(btn)
+ btn.onclick=()=>play(btn,key)
+}
+function draw(){
+ stop();observer.disconnect();visible.clear();body.replaceChildren()
+ $('#total').textContent=(list.length===rows.length?rows.length+' 词 · '+rows.reduce((s,r)=>s+r[5].length,0)+' 条例句':list.length+' / '+rows.length+' 词')+' · 美音'
+ if(!list.length)msg.textContent='没有匹配的单词'
+ for(const [n,w,ipa,meaning,notes,examples] of list){
+ const tr=add(body,'tr');add(tr,'td',n);const main=add(tr,'td'),note=add(tr,'td'),ex=add(tr,'td')
+ sound(main,w);add(main,'i',ipa);main.append(meaning||'')
+ for(const [title,text] of notes){const box=add(note,'div');if(title)add(box,'em',title);box.append(text||'')}
+ for(const [en,cn,h] of examples){const box=add(ex,'div');sound(box,en,h);add(box,'span',cn).hidden=!$('#translation').checked}
+ }
+}
+function filter(){
+ const q=$('input').value.trim().toLowerCase()
+ list=rows.filter(r=>!q||r[1][0].toLowerCase().includes(q)||r[3]?.includes(q))
+ if(q)list.sort((a,b)=>Number(b[1][0].toLowerCase()===q)-Number(a[1][0].toLowerCase()===q))
+ draw()
+}
+$('input').oninput=filter
+$('#topBtn').onclick=()=>window.scrollTo(0,0)
+$('#translation').onchange=e=>document.querySelectorAll('td span').forEach(s=>s.hidden=!e.target.checked)
+document.onkeydown=e=>{if(e.key==='Escape')stop()}
+filter()
+</script></html>

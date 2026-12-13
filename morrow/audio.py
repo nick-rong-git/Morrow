@@ -24,13 +24,6 @@ try:
 except ImportError:
     edge_tts = None
 
-try:
-    import pythoncom
-    import win32com.client
-except ImportError:
-    pythoncom = None
-
-
 NEURAL_VOICES = {
     "US": "en-US-JennyNeural",
     "UK": "en-GB-SoniaNeural",
@@ -47,7 +40,7 @@ class AudioEngine:
         self._downloads = {}
         self._prefetch_slots = threading.BoundedSemaphore(3)
         self._word_prefetch_slots = threading.BoundedSemaphore(2)
-        self._word_prefetch: tuple[tuple[str, str, str], Future[tuple[str | None, Sound | None]]] | None = None
+        self._word_prefetch: tuple[tuple[str, str], Future[tuple[str | None, Sound | None]]] | None = None
         self._word_channel: Channel | None = None
         self._winmm = ctypes.windll.winmm if sys.platform == "win32" else None
 
@@ -55,7 +48,7 @@ class AudioEngine:
         return os.path.join(self.cache_dir, hashlib.md5(key.encode("utf-8")).hexdigest() + ".mp3")
 
     def _get_sentence_cache_path(self, text: str, accent: str) -> str:
-        return self._cache_path(f"sent_{accent.upper()}_{text.strip()}")
+        return self._cache_path(f"edge_{NEURAL_VOICES[accent.upper()]}_{text.strip()}")
 
     @staticmethod
     def _is_mp3(path: str) -> bool:
@@ -225,18 +218,16 @@ class AudioEngine:
         else:
             worker(*args, cancelled)
 
-    def play_word(
-        self, url: str, async_play: bool = True, *, fallback_text: str = "", accent: str = "US", example: str = "",
-    ) -> None:
-        example = example.strip()
-        if url or fallback_text or example:
-            self._play(self._play_word_sync, (url, fallback_text, accent.upper(), example), async_play)
+    def play_word(self, text: str, async_play: bool = True, *, accent: str = "US", example: str = "") -> None:
+        text, example = text.strip(), example.strip()
+        if text or example:
+            self._play(self._play_word_sync, (text, accent.upper(), example), async_play)
 
-    def prefetch_word(self, url: str, *, fallback_text: str = "", accent: str = "US") -> None:
-        if self._winmm is None or not (url or fallback_text):
+    def prefetch_word(self, text: str, *, accent: str = "US") -> None:
+        text, accent = text.strip(), accent.upper()
+        if self._winmm is None or not text:
             return
-        accent = accent.upper()
-        key = (url, fallback_text, accent)
+        key = (text, accent)
         with self._lock:
             if self._word_prefetch is not None and self._word_prefetch[0] == key:
                 return
@@ -249,9 +240,7 @@ class AudioEngine:
         def prepare():
             path, sound = None, None
             try:
-                path = self.download_url_if_needed(url)
-                if path is None and fallback_text:
-                    path = self._ensure_sentence_mp3(fallback_text, accent)
+                path = self._ensure_sentence_mp3(text, accent)
                 sound = self._decode_word(path)
             finally:
                 prepared.set_result((path, sound))
@@ -263,29 +252,26 @@ class AudioEngine:
             prepared.set_result((None, None))
             self._word_prefetch_slots.release()
 
-    def _play_word_sync(self, url, fallback_text, accent, example, cancelled) -> None:
+    def _play_word_sync(self, text, accent, example, cancelled) -> None:
         if cancelled.is_set():
             return
-        with self._lock:
-            prefetch = self._word_prefetch
-        if prefetch is not None and prefetch[0] == (url, fallback_text, accent):
-            path, sound = prefetch[1].result()
-            if path is None:
-                # Use the local voice now and allow the next replay to retry.
-                with self._lock:
-                    if self._word_prefetch is prefetch:
-                        self._word_prefetch = None
-                if fallback_text and not cancelled.is_set():
-                    self._sapi_fallback(fallback_text, cancelled)
-        else:
-            prefetch = None
-            path = self.download_url_if_needed(url)
-            sound = self._decode_word(path)
-        played = sound is not None and self._play_decoded_word(sound, cancelled)
-        if not played and path is not None and not cancelled.is_set():
-            played = self._play_file_sync(path, cancelled)
-        if not played and (path or prefetch is None) and fallback_text and not cancelled.is_set():
-            self._speak_sentence_sync(fallback_text, accent, cancelled)
+        if text:
+            with self._lock:
+                prefetch = self._word_prefetch
+            if prefetch is not None and prefetch[0] == (text, accent):
+                path, sound = prefetch[1].result()
+                if path is None:
+                    with self._lock:
+                        if self._word_prefetch is prefetch:
+                            self._word_prefetch = None
+            else:
+                path = self._ensure_sentence_mp3(text, accent)
+                sound = self._decode_word(path)
+            if not path or cancelled.is_set():
+                return
+            if sound is None or not self._play_decoded_word(sound, cancelled):
+                if not self._play_file_sync(path, cancelled):
+                    return
         if example and not cancelled.is_set():
             self._speak_sentence_sync(example, accent, cancelled)
 
@@ -300,13 +286,7 @@ class AudioEngine:
 
     def _synth_sentence(self, text: str, accent: str, path: str) -> bool:
         voice = NEURAL_VOICES.get(accent, NEURAL_VOICES["US"])
-        if asyncio.run(self._async_synth_edge(text, voice, path)):
-            return True
-        query = urllib.parse.urlencode({
-            "lan": "uk" if accent == "UK" else "en",
-            "text": text, "spd": 3, "source": "web",
-        })
-        return self._download(f"https://fanyi.baidu.com/gettts?{query}", path)
+        return asyncio.run(self._async_synth_edge(text, voice, path))
 
     def _ensure_sentence_mp3(self, text: str, accent: str) -> Optional[str]:
         return self._cache_mp3(
@@ -337,33 +317,8 @@ class AudioEngine:
         if cancelled.is_set():
             return
         path = self._ensure_sentence_mp3(text, accent)
-        if path and self._play_file_sync(path, cancelled):
-            return
-        self._sapi_fallback(text, cancelled)
-
-    def _sapi_fallback(self, text: str, cancelled: threading.Event) -> None:
-        if pythoncom is None:
-            return
-        with self._play_lock:
-            if cancelled.is_set():
-                return
-            try:
-                pythoncom.CoInitialize()
-                try:
-                    speaker = win32com.client.Dispatch("SAPI.SpVoice")
-                    for voice in speaker.GetVoices():
-                        if any(name in voice.GetDescription() for name in ("English", "Zira", "David")):
-                            speaker.Voice = voice
-                            break
-                    speaker.Speak(text, 1)
-                    while not cancelled.is_set() and not speaker.WaitUntilDone(50):
-                        pass
-                    if cancelled.is_set():
-                        speaker.Speak("", 3)
-                finally:
-                    pythoncom.CoUninitialize()
-            except Exception:
-                pass
+        if path and not cancelled.is_set():
+            self._play_file_sync(path, cancelled)
 
 
 audio_engine = AudioEngine()

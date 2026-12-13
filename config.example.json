@@ -7,6 +7,7 @@
     "auto_play_example": false,
     "accent": "US",
     "data_dir": "data",
+    "maimemo_notes_db": "",
     "record_enabled": true,
     "hide_judge_hint": false
 }

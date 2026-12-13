@@ -1,8 +1,10 @@
 """Morrow 命令行入口与学习流程。"""
 
 import asyncio
+from contextlib import closing, nullcontext
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
 from typing import Any, Dict
@@ -11,14 +13,17 @@ from rich.console import Console
 from rich.text import Text
 
 from .audio import audio_engine
+from .card_input import CardInput
 from .client import MorrowClient
 from .config import Config
+from .pdf_export import cache_word
+from .ui.export import show_export_modal
+from .ui.collect import show_collection_modal
 from .terminal import terminal_session
 from .ui.viewport import CardViewport
 from .ui import (
     EXAMPLE_KEYS,
     get_study_examples,
-    render_banner,
     render_disguise_answer_panel,
     render_disguise_recall_panel,
     render_study_answer_card,
@@ -100,23 +105,20 @@ async def async_read_key() -> str:
         termios.tcsetattr(fd, termios.TCSADRAIN, previous)
 
 
-async def _read_command(console: Console) -> str:
-    key = (await async_read_key()).lower()
+async def _read_command(console: Console, *, card: CardInput | None = None) -> str:
+    event = await card.read() if card else None
+    key = (event or await async_read_key()).lower()
     if key in ("\x1b", "b"):
         audio_engine.stop()
-        trigger_boss(console)
-        await async_read_key()
+        with card.paused() if card else nullcontext():
+            trigger_boss(console)
+            await async_read_key()
         return ""
     return key
 
 
-def word_audio_url(word: Dict[str, Any], accent: str) -> str:
-    speeches = word.get("speeches", {})
-    return speeches.get(accent) or word.get(f"audio_{accent.lower()}") or word.get("audio_us") or word.get("audio_uk") or ""
-
-
 def play_word_sound(word: Dict[str, Any], accent: str, *, example: str = "") -> None:
-    audio_engine.play_word(word_audio_url(word, accent), fallback_text=word.get("spelling", ""), accent=accent, example=example)
+    audio_engine.play_word(word.get("spelling", ""), accent=accent, example=example)
 
 
 async def _get_word(client: MorrowClient) -> Dict[str, Any]:
@@ -129,15 +131,24 @@ async def _get_word(client: MorrowClient) -> Dict[str, Any]:
 async def run_learning_session(
     client: MorrowClient, config: Config, console: Console,
 ) -> None:
+    with closing(CardInput(console.is_terminal)) as card:
+        await _study_cards(client, config, console, card)
+
+
+async def _study_cards(
+    client: MorrowClient, config: Config, console: Console, card: CardInput,
+) -> None:
     stats = {"total": 0, "known": 0, "fuzzy": 0, "forgot": 0, "mastered": 0}
     history = []
     accent = config.accent
     ui_mode = config.ui_mode
     word_audio_timing = config.word_audio_timing
     word = await _get_word(client)
+    cache_warning_shown = False
 
     while True:
         if not word.get("id"):
+            card.close()
             audio_engine.stop()
             show_completion_screen(console, stats)
             key = await _read_command(console)
@@ -151,7 +162,20 @@ async def run_learning_session(
                 await show_dictionary_modal(console)
             continue
 
+        card.start()
+        if config.record_enabled:
+            try:
+                cache_word(config.config_path.parent / config.data_dir / "export_words.db", word)
+            except (OSError, sqlite3.Error):
+                if not cache_warning_shown:
+                    console.print(Text("  无法保存 PDF 词条缓存，本次学习可继续。", style="bold yellow"))
+                    cache_warning_shown = True
+
         phrases = [phrase["en"] for phrase in get_study_examples(word)]
+        def play_current_word():
+            first = phrases[0] if config.auto_play_example and phrases else ""
+            play_word_sound(word, accent, example=first)
+
         finished = client.progress.get("finished", 0)
         total = client.progress.get("total", 0)
         recall_start = time.monotonic()
@@ -160,9 +184,9 @@ async def run_learning_session(
         reveal_audio = False
         viewport = CardViewport()
         audio_engine.stop()
-        audio_engine.prefetch_word(word_audio_url(word, accent), fallback_text=word.get("spelling", ""), accent=accent)
+        audio_engine.prefetch_word(word.get("spelling", ""), accent=accent)
         if word_audio_timing == "recall":
-            play_word_sound(word, accent)
+            play_current_word()
         for phrase in phrases:
             audio_engine.prefetch_sentence(phrase, accent=accent)
 
@@ -179,13 +203,14 @@ async def run_learning_session(
 
             if reveal_audio:
                 reveal_audio = False
-                example = phrases[0] if config.auto_play_example and phrases else ""
                 if word_audio_timing == "answer":
-                    play_word_sound(word, accent, example=example)
-                elif example:
-                    audio_engine.speak_sentence(example, accent=accent)
+                    play_current_word()
 
-            key = await _read_command(console)
+            key = await _read_command(console, card=card)
+            if key == "mouse_left":
+                key = "1" if answered else " "
+            elif key == "mouse_right":
+                key = "2" if answered else ""
             if key == "q":
                 return
             elif key in ("up", "down", "page_up", "page_down"):
@@ -193,13 +218,20 @@ async def run_learning_session(
             elif key == "h":
                 if not config.update(hide_judge_hint=not config.hide_judge_hint):
                     viewport.feedback = "无法保存提示栏设置。"
+            elif key == "a":
+                if config.update(auto_play_example=not config.auto_play_example):
+                    if not config.auto_play_example:
+                        audio_engine.stop()
+                    viewport.feedback = "单词后读首句已" + ("开启" if config.auto_play_example else "关闭")
+                else:
+                    viewport.feedback = "无法保存例句朗读设置。"
             elif key == "p":
-                play_word_sound(word, accent)
+                play_current_word()
             elif key == "t":
                 accent = "UK" if accent == "US" else "US"
-                audio_engine.prefetch_word(word_audio_url(word, accent), fallback_text=word.get("spelling", ""), accent=accent)
+                audio_engine.prefetch_word(word.get("spelling", ""), accent=accent)
                 if answered:
-                    play_word_sound(word, accent)
+                    play_current_word()
                 for phrase in phrases:
                     audio_engine.prefetch_sentence(phrase, accent=accent)
             elif key == "m":
@@ -221,14 +253,15 @@ async def run_learning_session(
                 else:
                     viewport.feedback = "没有可撤回的单词。"
             elif key in ("/", "d"):
-                await show_dictionary_modal(console)
+                with card.paused():
+                    await show_dictionary_modal(console)
                 if answered:
                     judge_start = time.monotonic()
                 else:
                     recall_start = time.monotonic()
             elif key in (" ", "\r", "\n"):
                 if answered:
-                    play_word_sound(word, accent)
+                    play_current_word()
                 else:
                     judge_start = time.monotonic()
                     recall_ms = int((judge_start - recall_start) * 1000)
@@ -263,7 +296,6 @@ def _render_menu(
     console: Console, config: Config, progress: Dict[str, int], message: str, *, rest_auth_failed: bool = False,
 ) -> None:
     console.clear()
-    render_banner(console)
     if progress:
         console.print(Text(f"  墨墨今日进度 {progress['finished']}/{progress['total']} 词", style="bold #50fa7b"))
     elif rest_auth_failed:
@@ -275,10 +307,10 @@ def _render_menu(
         console.print(Text(f"  {message}", style="bold #f1fa8c"))
     console.print()
     if config.hide_judge_hint:
-        console.print(Text("  [y] 开始背词  [s] 设置  [h] 显示提示  [q] 退出", style="dim #6272a4"))
+        console.print(Text("  [y] 开始背词  [c] 批量采集  [x] 导出 PDF  [s] 设置  [h] 显示提示  [q] 退出", style="dim #6272a4"))
     else:
         console.print(Text(
-            "  [y] 开始背词  [r] 提前复习  [/] 查词典  [s] 设置  [m] 切换模式  [h] 隐藏提示  [Esc/b] 老板键  [q] 退出",
+            "  [y] 开始背词  [r] 提前复习  [c] 批量采集  [x] 导出 PDF  [/] 查词典  [s] 设置  [m] 切换模式  [h] 隐藏提示  [Esc/b] 老板键  [q] 退出",
             style="bold #00f0ff",
         ))
 
@@ -317,6 +349,13 @@ async def _run(console: Console, config: Config) -> None:
                 return
             if key == "/":
                 await show_dictionary_modal(console)
+            elif key == "x":
+                message = await show_export_modal(console, config)
+            elif key == "c":
+                if client is not None:
+                    await client.close()
+                    client = None
+                message = await show_collection_modal(console, config, async_read_key)
             elif key == "s":
                 await show_settings_modal(console, config)
                 if client is not None and client.ws_token != config.ws_token:
@@ -358,6 +397,18 @@ async def _run(console: Console, config: Config) -> None:
 
 
 def main() -> None:
+    if any(arg.split("=", 1)[0] in {"--export-markdown", "--serve-md-audio"} for arg in sys.argv[1:]):
+        from .markdown_audio import main as markdown_audio_main
+        markdown_audio_main(sys.argv[1:])
+        return
+    if any(arg.split("=", 1)[0] in {"--collect", "--export-collection"} for arg in sys.argv[1:]):
+        from .collector import collection_main
+        collection_main(sys.argv[1:])
+        return
+    if "--export-pdf" in sys.argv[1:] or any(arg.startswith("--export-pdf=") for arg in sys.argv[1:]):
+        from .pdf_export import export_main
+        export_main(sys.argv[1:])
+        return
     config = Config(Path(__file__).resolve().parent.parent / "config.json")
     audio_engine.cache_dir = config.config_path.parent / config.data_dir / "audio_cache"
     with terminal_session() as console:

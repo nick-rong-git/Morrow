@@ -81,7 +81,7 @@ def render_study_recall_card(
     if difficulty:
         content.append(" " + "★" * min(5, difficulty), style="#f1fa8c")
         
-    content.append("\n\n(先回忆读音和释义，再按空格或回车查看答案)\n", style="italic dim #6272a4")
+    content.append("\n\n(先回忆读音和释义，再点左键或按空格、回车查看答案)\n", style="italic dim #6272a4")
 
     panel = Panel(
         Align.center(content),
@@ -249,7 +249,7 @@ def render_disguise_recall_panel(
     }
 
     hint = "[h] show keys" if hide_judge_hint else (
-        "[Enter/Space] view  [p] audio  [t] accent  [u] undo  [/] lookup  [h] hide  [m] mode  [Esc/b] boss  [q] quit"
+        "[Enter/Space] view  [p] audio  [a] auto example  [t] accent  [u] undo  [/] lookup  [h] hide  [m] mode  [Esc/b] boss  [q] quit"
     )
     draw_card(console, Text(json.dumps(data, ensure_ascii=False, indent=2)), Text(hint), viewport)
 
@@ -296,7 +296,7 @@ def render_disguise_answer_panel(
         keys = "/".join(EXAMPLE_KEYS[:len(examples)])
         example_hint = f"  [e] first  [{keys}] examples" if keys else ""
         hint = (
-            f"[1] pass  [2] vague  [3] fail  [0] kill  |  [Enter/Space/p] replay word{example_hint}  [t] accent  |  "
+            f"[1] pass  [2] vague  [3] fail  [0] kill  |  [Enter/Space/p] replay word{example_hint}  [a] auto example  [t] accent  |  "
             "[u] undo  [/] search  [h] hide  [m] mode  [Esc/b] boss  [q] quit"
         )
     draw_card(console, Text(json.dumps(data, ensure_ascii=False, indent=2)), Text(hint), viewport, soft_wrap=True)
